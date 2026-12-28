@@ -98,6 +98,33 @@ for SECRET_FILE in Configs/Secret.xcconfig weatherlr/Secrets.plist; do
   fi
 done
 
+# PréviCA+ hides PWS errors: a rejected key would ship unnoticed. Only a missing
+# or rejected key stops the release; an outage of the service does not.
+check_pws_key() {
+  local key status
+  key=$(/usr/libexec/PlistBuddy -c "Print :PWS_API_KEY" weatherlr/Secrets.plist 2>/dev/null) || key=""
+  if [ -z "$key" ]; then
+    echo "ERROR: PWS_API_KEY is missing from weatherlr/Secrets.plist." >&2
+    return 1
+  fi
+  # The URL goes through stdin to keep the key out of the process list.
+  status=$(printf 'url = "https://api.weather.com/v2/pws/observations/current?stationId=KMAHANOV10&format=json&units=e&apiKey=%s"\n' "$key" \
+    | curl -s -K - -o /dev/null -w '%{http_code}' --max-time 20) || true
+  case "$status" in
+    200|204) echo "=== PWS API key accepted ===" ;;
+    401|403)
+      echo "ERROR: Weather Underground rejected PWS_API_KEY (HTTP $status). Fix weatherlr/Secrets.plist." >&2
+      return 1 ;;
+    *) echo "WARNING: could not check PWS_API_KEY (HTTP ${status:-none}); continuing." >&2 ;;
+  esac
+}
+
+for SCHEME in "${SCHEMES[@]}"; do
+  if [ "$SCHEME" = "PréviCA+" ]; then
+    check_pws_key
+  fi
+done
+
 ARCHIVE_DIR=~/Library/Developer/Xcode/Archives/$(date +%Y-%m-%d)
 # Under $TMPDIR: the Safehouse sandbox refuses to read or write /tmp.
 TEMP_ROOT="${TMPDIR:-/tmp}"

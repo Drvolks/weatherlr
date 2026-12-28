@@ -1,129 +1,275 @@
 #!/bin/bash
-# Archive and upload PréviCA and PréviCA+ for iOS to TestFlight
-# (watchOS app is embedded in the iOS archive)
+# Archive and upload PréviCA+ and PréviCA for iOS to TestFlight
+# (the watch app is embedded in the iOS archive)
+#
+# Usage:
+#   ./archive-all.sh                       # both apps
+#   ./archive-all.sh --schemes "PréviCA+"  # only one
+#
+#   --schemes    comma-separated: PréviCA+, PréviCA   (default: both)
+#
+# Archives and exports run one at a time (each xcodebuild already uses every
+# core, and exports talk to Apple for signing); uploads run in parallel.
+# The commit is tagged build-<N> only once every upload has succeeded.
 #
 # Requirements:
-#   App Store Connect API key (.p8 file)
-#   Apple Distribution certificate in local Keychain
-#   Set these environment variables or edit the values below:
+#   Configs/Secret.xcconfig and weatherlr/Secrets.plist (not in git)
+#   Apple Distribution certificate in the Keychain
+#   App Store Connect API key, through these environment variables:
 #     ASC_KEY_ID       - API Key ID
 #     ASC_ISSUER_ID    - Issuer ID
 #     ASC_KEY_PATH     - Path to AuthKey_XXXX.p8 file
+#
+# Inside the Safehouse sandbox (T3 on the Mac Studio): signing identities come
+# from the agents' keychain, the ASC_* variables from the environment, and
+# altool finds the key through API_PRIVATE_KEYS_DIR (set below from ASC_KEY_PATH).
 
 set -e
+
+# --- What to build (options) ---
+
+ALL_SCHEMES=("PréviCA+" "PréviCA")
+SCHEMES=("${ALL_SCHEMES[@]}")
+
+usage() {
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# Splits a comma-separated list and checks each value against the allowed ones.
+parse_schemes() {
+  local item candidate ok
+  SCHEMES=()
+  IFS=',' read -ra SCHEMES <<< "$1"
+  if [ "${#SCHEMES[@]}" -eq 0 ]; then
+    echo "ERROR: --schemes needs at least one value (${ALL_SCHEMES[*]})." >&2
+    exit 2
+  fi
+  for item in "${SCHEMES[@]}"; do
+    ok=0
+    for candidate in "${ALL_SCHEMES[@]}"; do
+      [ "$item" = "$candidate" ] && ok=1
+    done
+    if [ "$ok" -eq 0 ]; then
+      echo "ERROR: unknown scheme '$item' (expected: ${ALL_SCHEMES[*]})." >&2
+      exit 2
+    fi
+  done
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --schemes)
+      [ "$#" -ge 2 ] || { echo "ERROR: --schemes needs a value." >&2; exit 2; }
+      parse_schemes "$2"
+      shift 2 ;;
+    -h|--help)
+      usage
+      exit 0 ;;
+    *)
+      echo "ERROR: unknown option '$1'." >&2
+      usage >&2
+      exit 2 ;;
+  esac
+done
+
+echo "=== Schemes: ${SCHEMES[*]} ==="
 
 # App Store Connect API key config
 KEY_ID="${ASC_KEY_ID:?Set ASC_KEY_ID environment variable}"
 ISSUER_ID="${ASC_ISSUER_ID:?Set ASC_ISSUER_ID environment variable}"
 KEY_PATH="${ASC_KEY_PATH:?Set ASC_KEY_PATH environment variable}"
 
-ARCHIVE_DIR=~/Library/Developer/Xcode/Archives/$(date +%Y-%m-%d)
-EXPORT_DIR=/tmp/PreviCA-export
-PROJECT=weatherlr.xcodeproj
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-EXPORT_PLIST_TEMPLATE="$SCRIPT_DIR/ExportOptions.plist"
-EXPORT_PLIST="/tmp/PreviCA-ExportOptions.plist"
-
-# Read DEVELOPMENT_TEAM from xcconfig
-TEAM_ID=$(grep '^DEVELOPMENT_TEAM' "$SCRIPT_DIR/Configs/Secret.xcconfig" | sed 's/.*= *//')
-if [ -z "$TEAM_ID" ]; then
-  echo "ERROR: DEVELOPMENT_TEAM not found in Configs/Secret.xcconfig"
+# altool looks the key up by name (AuthKey_<id>.p8) in ./private_keys,
+# ~/private_keys, ~/.private_keys, ~/.appstoreconnect/private_keys or
+# $API_PRIVATE_KEYS_DIR. Inside the sandbox only the key's own folder is readable.
+export API_PRIVATE_KEYS_DIR="$(cd "$(dirname "$KEY_PATH")" && pwd)"
+if [ ! -f "$API_PRIVATE_KEYS_DIR/AuthKey_$KEY_ID.p8" ]; then
+  echo "ERROR: altool needs the key as $API_PRIVATE_KEYS_DIR/AuthKey_$KEY_ID.p8 (ASC_KEY_PATH=$KEY_PATH)." >&2
   exit 1
 fi
-sed "s/TEAM_ID_PLACEHOLDER/$TEAM_ID/" "$EXPORT_PLIST_TEMPLATE" > "$EXPORT_PLIST"
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+
+for SECRET_FILE in Configs/Secret.xcconfig weatherlr/Secrets.plist; do
+  if [ ! -f "$SECRET_FILE" ]; then
+    echo "ERROR: $SECRET_FILE is missing (it is not in git)." >&2
+    exit 1
+  fi
+done
+
+ARCHIVE_DIR=~/Library/Developer/Xcode/Archives/$(date +%Y-%m-%d)
+# Under $TMPDIR: the Safehouse sandbox refuses to read or write /tmp.
+TEMP_ROOT="${TMPDIR:-/tmp}"
+EXPORT_DIR="${TEMP_ROOT%/}/PreviCA-export"
+EXPORT_PLIST="$EXPORT_DIR/ExportOptions.plist"
+PROJECT=weatherlr.xcodeproj
 
 AUTH_FLAGS=(-allowProvisioningUpdates \
   -authenticationKeyPath "$KEY_PATH" \
   -authenticationKeyID "$KEY_ID" \
   -authenticationKeyIssuerID "$ISSUER_ID")
 
+EXPORT_RETRY_MAX_ATTEMPTS="${EXPORT_RETRY_MAX_ATTEMPTS:-4}"
+EXPORT_RETRY_BASE_DELAY_SECONDS="${EXPORT_RETRY_BASE_DELAY_SECONDS:-15}"
+
 rm -rf "$EXPORT_DIR"
+mkdir -p "$EXPORT_DIR"
 
-# --- Derive build number from git commit count ---
+# --- Keep the screen from locking ---
+# The final tag push may need an SSH key that is unavailable once the screen
+# locks. caffeinate exits with this script.
 
-cd "$SCRIPT_DIR"
+caffeinate -di -w $$ &
+
+# --- Determine build number from git commit count ---
+
+git pull --ff-only
 BUILD_NUMBER=$(git rev-list HEAD --count)
 echo "=== Build number (git commit count): $BUILD_NUMBER ==="
 
-TAG="build-$BUILD_NUMBER"
-echo "=== Tagging commit as $TAG ==="
-git tag "$TAG"
-git push origin "$TAG"
+# Read DEVELOPMENT_TEAM from xcconfig
+TEAM_ID=$(sed -n 's/^DEVELOPMENT_TEAM *= *//p' Configs/Secret.xcconfig)
+if [ -z "$TEAM_ID" ]; then
+  echo "ERROR: DEVELOPMENT_TEAM not found in Configs/Secret.xcconfig" >&2
+  exit 1
+fi
+sed "s/TEAM_ID_PLACEHOLDER/$TEAM_ID/" ExportOptions.plist > "$EXPORT_PLIST"
 
-# Stamp CFBundleVersion into all Info.plist files inside an xcarchive
+# File name used for a scheme's archive, export folder and log
+slug() {
+  case "$1" in
+    "PréviCA+") echo "PreviCAPlus" ;;
+    "PréviCA")  echo "PreviCA" ;;
+  esac
+}
+
+# Stamp CFBundleVersion into every Info.plist of an archive: the app, its
+# extensions and the embedded watch app must all carry the same number.
 stamp_build_number() {
-  local archive="$1"
-  echo "  Stamping build $BUILD_NUMBER in $archive"
-  # App and extension Info.plist files
+  local archive="$1" plist
   find "$archive/Products" -name "Info.plist" -print0 | while IFS= read -r -d '' plist; do
     if /usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$plist" &>/dev/null; then
       /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$plist"
     fi
   done
-  # Archive-level metadata
-  if /usr/libexec/PlistBuddy -c "Print ApplicationProperties:CFBundleVersion" "$archive/Info.plist" &>/dev/null; then
-    /usr/libexec/PlistBuddy -c "Set :ApplicationProperties:CFBundleVersion $BUILD_NUMBER" "$archive/Info.plist"
-  fi
+  /usr/libexec/PlistBuddy -c "Set :ApplicationProperties:CFBundleVersion $BUILD_NUMBER" "$archive/Info.plist"
 }
 
-# --- PréviCA+ (plus) ---
+retry_export_archive() {
+  local attempt=1
+  local max_attempts="$1"
+  shift
 
-echo "=== Archiving PréviCA+ ==="
-xcodebuild archive -project "$PROJECT" -scheme "PréviCA+" \
-  -destination 'generic/platform=iOS' \
-  -archivePath "$ARCHIVE_DIR/PreviCAPlus-iOS.xcarchive" \
-  "${AUTH_FLAGS[@]}"
+  while [ "$attempt" -le "$max_attempts" ]; do
+    echo "=== Export attempt $attempt/$max_attempts ==="
+    if xcodebuild -exportArchive "$@"; then
+      return 0
+    fi
 
-stamp_build_number "$ARCHIVE_DIR/PreviCAPlus-iOS.xcarchive"
+    if [ "$attempt" -eq "$max_attempts" ]; then
+      echo "ERROR: Export failed after $max_attempts attempts."
+      return 1
+    fi
 
-echo "=== Exporting PréviCA+ ==="
-mkdir -p "$EXPORT_DIR/Plus"
-xcodebuild -exportArchive \
-  -archivePath "$ARCHIVE_DIR/PreviCAPlus-iOS.xcarchive" \
-  -exportOptionsPlist "$EXPORT_PLIST" \
-  -exportPath "$EXPORT_DIR/Plus" \
-  "${AUTH_FLAGS[@]}"
+    local sleep_seconds=$((EXPORT_RETRY_BASE_DELAY_SECONDS * attempt))
+    echo "Export failed (likely transient). Retrying in ${sleep_seconds}s..."
+    sleep "$sleep_seconds"
+    attempt=$((attempt + 1))
+  done
+}
 
-echo "=== Uploading PréviCA+ to TestFlight ==="
-ARTIFACT=$(find "$EXPORT_DIR/Plus" \( -name "*.ipa" -o -name "*.pkg" \) -print -quit)
-if [ -z "$ARTIFACT" ]; then
-  echo "ERROR: No IPA found in $EXPORT_DIR/Plus"
+# --- Archive and stamp ---
+
+for SCHEME in "${SCHEMES[@]}"; do
+  ARCHIVE="$ARCHIVE_DIR/$(slug "$SCHEME")-iOS.xcarchive"
+  echo "=== Archiving $SCHEME ==="
+  xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" \
+    -destination 'generic/platform=iOS' \
+    -archivePath "$ARCHIVE" \
+    "${AUTH_FLAGS[@]}"
+  echo "=== Stamping build $BUILD_NUMBER in $SCHEME ==="
+  stamp_build_number "$ARCHIVE"
+done
+
+# --- Export (sign for distribution) ---
+
+for SCHEME in "${SCHEMES[@]}"; do
+  echo "=== Exporting $SCHEME ==="
+  retry_export_archive "$EXPORT_RETRY_MAX_ATTEMPTS" \
+    -archivePath "$ARCHIVE_DIR/$(slug "$SCHEME")-iOS.xcarchive" \
+    -exportOptionsPlist "$EXPORT_PLIST" \
+    -exportPath "$EXPORT_DIR/$(slug "$SCHEME")" \
+    "${AUTH_FLAGS[@]}"
+done
+
+# --- Upload to TestFlight (in parallel) ---
+
+# Find every IPA first, so that a missing one stops the run before any upload.
+ARTIFACTS=()
+for SCHEME in "${SCHEMES[@]}"; do
+  ARTIFACT=$(find "$EXPORT_DIR/$(slug "$SCHEME")" -name "*.ipa" -print -quit)
+  if [ -z "$ARTIFACT" ]; then
+    echo "ERROR: No IPA found for $SCHEME in $EXPORT_DIR/$(slug "$SCHEME")" >&2
+    exit 1
+  fi
+  ARTIFACTS+=("$ARTIFACT")
+done
+
+UPLOAD_LOG_DIR="$EXPORT_DIR/upload-logs"
+mkdir -p "$UPLOAD_LOG_DIR"
+UPLOAD_PIDS=()
+
+for i in "${!SCHEMES[@]}"; do
+  echo "=== Uploading ${SCHEMES[$i]} to TestFlight ==="
+  xcrun altool --upload-app \
+    -f "${ARTIFACTS[$i]}" \
+    -t ios \
+    --apiKey "$KEY_ID" \
+    --apiIssuer "$ISSUER_ID" \
+    > "$UPLOAD_LOG_DIR/$(slug "${SCHEMES[$i]}").log" 2>&1 &
+  UPLOAD_PIDS+=($!)
+done
+
+# Wait for every upload, then report: one failure must not hide the others.
+UPLOAD_FAILED=0
+for i in "${!UPLOAD_PIDS[@]}"; do
+  if wait "${UPLOAD_PIDS[$i]}"; then
+    echo "=== Uploaded ${SCHEMES[$i]} ==="
+  else
+    echo "ERROR: Upload failed for ${SCHEMES[$i]}:"
+    UPLOAD_FAILED=1
+  fi
+  sed 's/^/    /' "$UPLOAD_LOG_DIR/$(slug "${SCHEMES[$i]}").log"
+done
+
+if [ "$UPLOAD_FAILED" -ne 0 ]; then
+  echo "ERROR: At least one upload failed; not tagging."
   exit 1
 fi
-xcrun altool --upload-app \
-  -f "$ARTIFACT" \
-  -t ios \
-  --apiKey "$KEY_ID" \
-  --apiIssuer "$ISSUER_ID"
 
-# --- PréviCA (free) ---
+# --- Tag git commit with build number ---
 
-echo "=== Archiving PréviCA ==="
-xcodebuild archive -project "$PROJECT" -scheme "PréviCA" \
-  -destination 'generic/platform=iOS' \
-  -archivePath "$ARCHIVE_DIR/PreviCA-iOS.xcarchive" \
-  "${AUTH_FLAGS[@]}"
-
-stamp_build_number "$ARCHIVE_DIR/PreviCA-iOS.xcarchive"
-
-echo "=== Exporting PréviCA ==="
-mkdir -p "$EXPORT_DIR/Free"
-xcodebuild -exportArchive \
-  -archivePath "$ARCHIVE_DIR/PreviCA-iOS.xcarchive" \
-  -exportOptionsPlist "$EXPORT_PLIST" \
-  -exportPath "$EXPORT_DIR/Free" \
-  "${AUTH_FLAGS[@]}"
-
-echo "=== Uploading PréviCA to TestFlight ==="
-ARTIFACT=$(find "$EXPORT_DIR/Free" \( -name "*.ipa" -o -name "*.pkg" \) -print -quit)
-if [ -z "$ARTIFACT" ]; then
-  echo "ERROR: No IPA found in $EXPORT_DIR/Free"
-  exit 1
+TAG="build-$BUILD_NUMBER"
+echo "=== Tagging commit as $TAG ==="
+if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+  EXISTING_TAG_COMMIT=$(git rev-list -n 1 "$TAG")
+  CURRENT_COMMIT=$(git rev-parse HEAD)
+  if [ "$EXISTING_TAG_COMMIT" = "$CURRENT_COMMIT" ]; then
+    echo "Tag $TAG already exists on current commit; skipping tag creation."
+  else
+    echo "ERROR: Tag $TAG already exists on a different commit ($EXISTING_TAG_COMMIT)."
+    echo "Refusing to retag. Create a new commit or choose another tag."
+    exit 1
+  fi
+else
+  git tag "$TAG"
 fi
-xcrun altool --upload-app \
-  -f "$ARTIFACT" \
-  -t ios \
-  --apiKey "$KEY_ID" \
-  --apiIssuer "$ISSUER_ID"
 
-echo "=== Both apps archived and uploaded to TestFlight ==="
+if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+  echo "Tag $TAG already exists on origin; skipping push."
+else
+  git push origin "$TAG"
+fi
+
+echo "=== Archived and uploaded to TestFlight: ${SCHEMES[*]} ==="

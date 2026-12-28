@@ -1,136 +1,72 @@
-# CLAUDE.md
+# CLAUDE.md - PréviCA
 
-## Project Overview
-PréviCA is an iOS/watchOS weather app that fetches data from Environment Canada.
-It supports English and French via bilingual API responses.
+Bilingual (English/French) iOS 16+ / watchOS 10+ weather app fed by Environment Canada. Swift 6.2, strict concurrency.
 
-### Variants
-Variants are **build configurations of a single target**, not separate targets:
+- **PréviCA** (App Store) and **PréviCA+** (internal) are build configurations of the same targets, not separate targets:
+  `Debug`/`Release` and `DebugInternal`/`ReleaseInternal`. Pick one with the scheme.
+- Code only for PréviCA+ goes under `#if ENABLE_PWS` (personal weather stations) or `#if ENABLE_PRECIPITATION`.
 
-- **PréviCA** — App Store build (`Debug` / `Release` configurations). `BUNDLE_DISPLAY_NAME = "PréviCA"`.
-- **PréviCA+** — Internal build (`DebugInternal` / `ReleaseInternal` configurations). `BUNDLE_DISPLAY_NAME = "PréviCA+"`. Passes `-DENABLE_PWS -DENABLE_PRECIPITATION` via `OTHER_SWIFT_FLAGS`, enabling Personal Weather Station data (`WeatherFramework/PWS/`) and the precipitation chart.
+## Build and test
 
-Code that is variant-specific is gated with `#if ENABLE_PWS` or `#if ENABLE_PRECIPITATION` — there is no `#if FREE` flag in this project.
+Builds run locally on the Mac Studio's T3 instance, inside the Safehouse sandbox. Use `xcodebuild` directly.
 
-## Tech Stack
+Two gitignored files are required, and new worktrees lack them: `Configs/Secret.xcconfig` (bundle ID prefix, team, app group)
+and `weatherlr/Secrets.plist` (`PWS_API_KEY`). Link the main checkout's. If one is missing there too, ask the user: never make
+up values, print them or commit them.
 
-- **Platforms**: iOS 16+ / watchOS 10+
-- **Language**: Swift 6.2 (strict concurrency)
-- **iOS UI**: **UIKit** with storyboards (`Main.storyboard`) and `UIViewController` subclasses. This is not a SwiftUI app on iOS.
-- **watchOS UI**: SwiftUI (`WatchApp.swift`, `WeatherContentView.swift`, …)
-- **Widgets**: SwiftUI + WidgetKit (`weatherlr Widget/`, `watch Widget/`)
-- **Architecture**: Classic UIKit MVC on iOS; lightweight `ObservableObject` model (`WatchWeatherModel`) on watchOS
-- **Minimum deployment**: iOS 16.0, watchOS 10.0
+```sh
+main="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"
+for f in Configs/Secret.xcconfig weatherlr/Secrets.plist; do
+  [ -e "$f" ] || { [ -f "$main/$f" ] && ln -s "$main/$f" "$f"; } || echo "missing: $f"
+done
 
-## Targets
-There are six native targets in `weatherlr.xcodeproj`:
+# iPhone app, with the watch app and widgets. "PréviCA" for the App Store variant
+xcodebuild build -project weatherlr.xcodeproj -scheme "PréviCA+" \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath .derivedData
 
-| Target            | Platform | Source directory       |
-|-------------------|----------|------------------------|
-| `weatherlr`       | iOS      | `weatherlr/`           |
-| `watch`           | watchOS  | `watch Extension/` *(note: target name ≠ directory name; `watch/` only holds Info.plist, assets, and entitlements)* |
-| `weatherlr Widget`| iOS      | `weatherlr Widget/`    |
-| `watch Widget`    | watchOS  | `watch Widget/`        |
-| `weatherlrTests`  | iOS      | `weatherlrTests/`      |
-| `weatherlrUITests`| iOS      | `weatherlrUITests/`    |
-
-Build configurations per target: `Debug`, `Release`, `DebugInternal`, `ReleaseInternal`.
-
-## Data Flow
-- **Primary source**: Environment Canada JSON API
-  `https://api.weather.gc.ca/collections/citypageweather-realtime/items/{cityId}?f=json`
-- **Pipeline**: URL → JSON `Data` → `JsonWeatherParser` → `WeatherInformation` / `AlertInformation` → `WeatherInformationWrapper` (cached via `ExpiringCache`) → UIKit view controllers
-- **Optional sources (PréviCA+ only)**: `WeatherFramework/WeatherKit/WeatherKitService.swift` and `WeatherFramework/PWS/PWSService.swift`
-- **Language**: user-selected (English/French), stored in `UserDefaults`. The JSON API returns bilingual data (en/fr fields) in a single response, so there is no second network call to switch language.
-
-## Key Directories
-- `weatherlr/` — iOS app source (view controllers, cells, storyboards)
-- `weatherlr/WeatherFramework/Json/` — JSON API response models (`WeatherApiResponse.swift`) and parser (`JsonWeatherParser.swift`)
-- `weatherlr/WeatherFramework/Rss/` — legacy RSS/XML parser (kept for offline debug mode only)
-- `weatherlr/WeatherFramework/Weather/` — core models: `WeatherInformation`, `WeatherInformationWrapper`, `AlertInformation`, `WeatherEnums`
-- `weatherlr/WeatherFramework/City/` — city model and helpers
-- `weatherlr/WeatherFramework/WeatherKit/` — Apple WeatherKit integration (used for supplemental data in PréviCA+)
-- `weatherlr/WeatherFramework/PWS/` — Personal Weather Station service (gated by `ENABLE_PWS`)
-- `watch Extension/` — watchOS SwiftUI app source (builds into the `watch` target — note the space in the directory name)
-- `weatherlr Widget/`, `watch Widget/` — WidgetKit extensions
-
-## Important Patterns
-- All weather condition strings (e.g., "Partly cloudy", "Dégagement") are mapped through `RssEntryToWeatherInformation.convertWeatherStatus()` — a 400+ case switch statement shared between the JSON parser and the legacy RSS parser.
-- The JSON API duplicates forecasts: the array contains the same data twice (first half = second half). `JsonWeatherParser` uses only the first half.
-- `currentConditions.condition` is optional in the API — it may be absent at night or when the station isn't reporting. The parser falls back to the first forecast's `abbreviatedForecast.textSummary`.
-- `WeatherDay` enum (`WeatherFramework/Weather/WeatherEnums.swift`) uses raw `Int` values: `.now = -1`, `.today = 0`, `.tomorow = 1` *(sic — one `r`, do not "fix")*, `.day2 = 2`, … up to `.day20 = 20`.
-- The day counter in forecast parsing increments on non-night entries (except `.today` night which also increments).
-- When adding new files under `WeatherFramework/`, make sure they are added to every target that needs them (typically `weatherlr`, `watch`, `weatherlr Widget`, `watch Widget`) — there is no shared framework module.
-
-## UI Notes
-- **iOS is UIKit**: most screens are `UIViewController` subclasses (`WeatherViewController`, `SettingsViewController`, `AlertViewController`, …). Do not "migrate to SwiftUI" on iOS as a side effect of other work — that's a separate project.
-- The bottom toolbar in `WeatherViewController` is dynamically rebuilt in `decorate()` to avoid empty liquid glass capsules on iOS 26. The warning button is only included when alerts are active.
-- `decorate()` is called from `viewDidLayoutSubviews`, which can fire before outlets are connected — always guard against nil outlets.
-- Radar URL is in localized strings (`radarUrl` key). Currently points to `weather.gc.ca/index_e.html` / `meteo.gc.ca/index_f.html`.
-- The watch app is SwiftUI; `WatchWeatherModel` is an `ObservableObject` that the views observe.
-
-## XcodeBuildMCP Integration
-**IMPORTANT**: This project uses XcodeBuildMCP for all Xcode operations. Prefer MCP tools over raw `xcodebuild` in the shell.
-
-Per-session flow:
-1. Call `mcp__XcodeBuildMCP__session_show_defaults` once at the start of the session to verify project / scheme / simulator are set. Only fall back to `mcp__XcodeBuildMCP__discover_projs` if defaults are missing or wrong.
-2. Common operations:
-   - **Build & run on sim**: `mcp__XcodeBuildMCP__build_run_sim`
-   - **Build only**: `mcp__XcodeBuildMCP__build_sim`
-   - **Test**: `mcp__XcodeBuildMCP__test_sim`
-   - **Clean**: `mcp__XcodeBuildMCP__clean` (before major rebuilds)
-   - **Logs**: `mcp__XcodeBuildMCP__start_sim_log_cap` / `mcp__XcodeBuildMCP__stop_sim_log_cap`
-
-## Build Notes
-- No iPhone 16 simulator is available on this machine; use **iPhone 17 Pro** or later.
-- `AppDelegateTests.swift:13` has a pre-existing Swift 6 concurrency issue that is unrelated to app functionality — do not block on it.
-- To build the PréviCA+ variant, select the `DebugInternal` or `ReleaseInternal` build configuration (scheme setting); do not look for a separate "Free" or "+" target.
-
-## Coding Standards
-
-### Swift
-- Swift 6.2 with strict concurrency — address new warnings, don't suppress them.
-- `async/await` for all async operations (not completion handlers in new code).
-- `guard` for early exits.
-- Prefer value types (`struct`) over reference types (`class`) for pure data.
-- Force-unwrap (`!`) only with a clear justification (storyboard outlets are the standard exception).
-- Follow Apple's Swift API Design Guidelines.
-
-### iOS (UIKit)
-- View controllers own their own state; no heavyweight MVVM layer on the iOS side.
-- Extract table view cell configuration into cell subclasses (see `WeatherTableViewCell`, `HourlyForecastCell`, …).
-- When adding new screens, match the existing storyboard-based pattern unless there's a strong reason to go SwiftUI.
-
-### watchOS / Widgets (SwiftUI)
-- Use `@State` for local view state, `@ObservedObject` / `@EnvironmentObject` for shared models.
-- Keep views small — extract when they exceed ~100 lines.
-- `NavigationStack` over the deprecated `NavigationView`.
-
-### Error handling
-Typed errors with `LocalizedError`:
-
-```swift
-enum AppError: LocalizedError {
-    case networkError(underlying: Error)
-    case validationError(message: String)
-
-    var errorDescription: String? {
-        switch self {
-        case .networkError(let error): return error.localizedDescription
-        case .validationError(let msg): return msg
-        }
-    }
-}
+# Without -only-testing, the PréviCA scheme also runs the UI tests
+xcodebuild test -project weatherlr.xcodeproj -scheme "PréviCA" -only-testing:weatherlrTests \
+  -destination 'platform=iOS Simulator,name=<from xcrun simctl list devices available>' -derivedDataPath .derivedData
 ```
 
-### Testing
-- Unit tests for parsing, model, and helper code under `weatherlrTests/`.
-- UI tests for critical user flows under `weatherlrUITests/`.
-- Existing tests use XCTest; new tests may use Swift Testing (`@Test`, `#expect`) where it fits.
-- Do not mock the network at the `URLSession` layer for parser tests — feed fixture JSON directly into `JsonWeatherParser`.
+- Build both schemes when a change touches `ENABLE_*` code.
+- `couldn't create cache file … xcrun_db` is harmless.
+- The project has no Swift packages, so it doesn't need the `-IDEPackageSupport…` options other projects use.
+- Parser tests feed JSON straight to `JsonWeatherParser`; don't mock `URLSession`. UI tests launch the app with `-UITest`, which
+  loads `ui_test_fixture.json` instead of using the network.
 
-### Do not
-- Introduce UIKit deprecation warnings (e.g. `UIApplication.shared.keyWindow`) — use scene-based APIs.
-- Add force unwraps without justification.
-- Ignore Swift 6 concurrency warnings.
-- Add a `#if FREE` flag — the correct flags in this project are `ENABLE_PWS` and `ENABLE_PRECIPITATION`.
+## Release (App Store Connect TestFlight)
+
+PréviCA goes to Apple's TestFlight, not the home one. Run `./archive-all.sh` from the main checkout on `main`, with everything
+committed and pushed. It pulls, archives, exports and uploads both apps, then pushes the tag `build-<N>`. The watch app is
+embedded in the iOS archive. `--schemes "PréviCA+"` (or `"PréviCA"`) publishes only one.
+
+- The `ASC_*` variables are already in the environment, and signing identities are in the agents' keychain. If a secret or a right
+  is missing, don't work around the sandbox: stop and ask the user.
+- N is the commit count, and App Store Connect refuses a number it already has. After a failure, rerun without committing, with
+  `--schemes` for only the app that was not uploaded.
+- The tag is pushed only when every upload of the run succeeded. If only its push failed, the builds are published:
+  `git push origin refs/tags/build-<N>`, without rerunning.
+- `security find-identity -v` wrongly says "0 valid identities" in the sandbox. To check signing, sign a file:
+  `cp /bin/echo t && codesign -f --timestamp -s "Apple Distribution" t`.
+- `Invalid Pre-Release Train` or `must contain a higher version`: that version is already approved. Raise every
+  `MARKETING_VERSION` in `project.pbxproj`.
+
+## Code
+
+- The iOS app is UIKit with storyboards and plain MVC: don't migrate screens to SwiftUI along the way. The watch app and the
+  widgets are SwiftUI.
+- The `watch` target's code is in `watch Extension/`; `watch/` only holds its Info.plist, assets and entitlements.
+- There is no shared framework: add each new file to `project.pbxproj`, in every target that needs it. For `WeatherFramework/`,
+  that is usually `weatherlr`, `watch`, `weatherlr Widget` and `watch Widget`.
+- Fix concurrency warnings instead of silencing them. No deprecated UIKit APIs, no unjustified force unwraps.
+
+## Pitfalls
+
+- `WeatherFramework/Rss/` is not dead code: `RssEntryToWeatherInformation.convertWeatherStatus()` maps the condition strings, in
+  both languages, for the JSON parser too.
+- `currentConditions.condition` can be missing (at night, or when a station is silent). `JsonWeatherParser` then uses the first
+  hourly forecast; the day's summary is only a last resort, because it can mention rain expected later.
+- `WeatherDay.tomorow` is misspelled on purpose: don't rename it.
+- `WeatherViewController.decorate()` runs from `viewDidLayoutSubviews`, sometimes before outlets are connected: guard against nil.
+  It rebuilds the toolbar to avoid empty Liquid Glass capsules on iOS 26.

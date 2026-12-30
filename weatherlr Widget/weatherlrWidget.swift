@@ -231,7 +231,12 @@ struct WeatherTimelineProvider: TimelineProvider {
 
 // MARK: - Views
 
-private let widgetBackground = Color(red: 31.0/255.0, green: 79.0/255.0, blue: 116.0/255.0)
+private let widgetBackground = Color(uiColor: UIColor { traits in
+    if traits.userInterfaceStyle == .dark {
+        return UIColor(red: 12.0/255.0, green: 31.0/255.0, blue: 48.0/255.0, alpha: 1)
+    }
+    return UIColor(red: 31.0/255.0, green: 79.0/255.0, blue: 116.0/255.0, alpha: 1)
+})
 
 struct SmallWeatherView: View {
     let entry: WeatherEntry
@@ -487,6 +492,19 @@ struct WeatherlrWidgetEntryView: View {
     let entry: WeatherEntry
 
     var body: some View {
+        if #available(iOSApplicationExtension 17.0, *) {
+            content.containerBackground(widgetBackground, for: .widget)
+        } else if family == .accessoryCircular {
+            content
+        } else {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(widgetBackground)
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
         switch family {
         case .systemMedium:
             MediumWeatherView(entry: entry)
@@ -506,12 +524,7 @@ struct WeatherlrWidget: Widget {
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: WeatherTimelineProvider()) { entry in
-            if #available(iOSApplicationExtension 17.0, *) {
-                WeatherlrWidgetEntryView(entry: entry)
-                    .containerBackground(widgetBackground, for: .widget)
-            } else {
-                WeatherlrWidgetEntryView(entry: entry)
-            }
+            WeatherlrWidgetEntryView(entry: entry)
         }
         .configurationDisplayName("PréviCA")
         .description("Current weather conditions")
